@@ -1,6 +1,7 @@
 package netherproxy
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -572,4 +574,69 @@ func TestLANTunnelGivesEachClientItsOwnIdentity(t *testing.T) {
 			t.Fatalf("BDS never saw client %d's own identity %s (saw %v)", i, p.l.NetworkID(), seen)
 		}
 	}
+}
+
+// TestTunnelReportsMissingAdvertisementOnce verifies that discovery requests
+// arriving before the upstream advertisement is known do not surface as the
+// library's per-request ERROR. They are expected in that state (startup, or an
+// unreachable upstream) and arrive once per client interface, so the tunnel
+// reports them as a single rate-limited line instead.
+func TestTunnelReportsMissingAdvertisementOnce(t *testing.T) {
+	// The tunnel's goroutines keep writing while the test reads, so both
+	// capture buffers are synchronized.
+	var libraryOutput, tunnelOutput lockedBuffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&libraryOutput, nil)))
+	defer slog.SetDefault(previous)
+
+	downAddr := freeUDPPort(t)
+	// Nothing listens at the upstream port, so no advertisement is learned.
+	tunnel, err := NewLANTunnel(TunnelConfig{
+		BindAddr:     downAddr,
+		UpstreamAddr: freeUDPPort(t),
+		Logger:       log.New(&tunnelOutput, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+
+	// A LAN client searches. The library sends a request every two seconds,
+	// so this produces several requests within the rate-limit window.
+	client, err := (discovery.ListenConfig{BroadcastAddress: mustUDP(t, downAddr)}).Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	time.Sleep(5 * time.Second)
+
+	if strings.Contains(libraryOutput.String(), "application data not set yet") {
+		t.Fatalf("library ERROR leaked to the console:\n%s", libraryOutput.String())
+	}
+	reports := strings.Count(tunnelOutput.String(), "LAN clients are searching for the world")
+	if reports != 1 {
+		t.Fatalf("got %d missing-advertisement reports in 5s, want exactly 1:\n%s", reports, tunnelOutput.String())
+	}
+	if !strings.Contains(tunnelOutput.String(), "reachable on UDP") {
+		t.Fatalf("report does not say what to check:\n%s", tunnelOutput.String())
+	}
+}
+
+// lockedBuffer is a bytes.Buffer that is safe to read while other goroutines
+// are still writing to it.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }

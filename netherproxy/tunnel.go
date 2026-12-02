@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"sort"
 	"strconv"
@@ -64,10 +65,11 @@ type LANTunnel struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu     sync.Mutex
-	routes map[uint64]route // connection ID -> owning client
-	bdsID  uint64
-	peers  map[string]*clientPeer // client network ID -> its upstream identity
+	mu        sync.Mutex
+	routes    map[uint64]route // connection ID -> owning client
+	bdsID     uint64
+	peers     map[string]*clientPeer // client network ID -> its upstream identity
+	lastNoAdv time.Time              // rate limit for "no advertisement yet" reports
 }
 
 type route struct {
@@ -152,6 +154,9 @@ const (
 	lanTunnelPeerQueue       = 128
 	lanTunnelForwardTimeout  = 6 * time.Second
 	lanTunnelForwardRetryGap = 100 * time.Millisecond
+	// How often LAN clients searching before the upstream advertisement is
+	// known are reported.
+	lanTunnelNoAdvInterval = 30 * time.Second
 )
 
 // NewLANTunnel starts the tunnel immediately. Call Close to stop it.
@@ -189,22 +194,8 @@ func NewLANTunnel(cfg TunnelConfig) (*LANTunnel, error) {
 		return nil, fmt.Errorf("nethernet tunnel: resolve UpstreamAddr: %w", err)
 	}
 
-	down, err := (discovery.ListenConfig{NetworkID: cfg.NetworkID}).Listen(cfg.BindAddr)
-	if err != nil {
-		return nil, fmt.Errorf("nethernet tunnel: downstream listen: %w", err)
-	}
-	// The probe only learns the upstream's advertisement. Client signaling
-	// never travels through it; each client gets a dedicated peer listener.
-	probe, err := (discovery.ListenConfig{BroadcastAddress: upAddr}).Listen("0.0.0.0:0")
-	if err != nil {
-		_ = down.Close()
-		return nil, fmt.Errorf("nethernet tunnel: upstream probe listen: %w", err)
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &LANTunnel{
-		down:      down,
-		probe:     probe,
 		upAddr:    upAddr,
 		assist:    cfg.MediaAssist,
 		advertise: cfg.AdvertiseIP.To4(),
@@ -218,6 +209,21 @@ func NewLANTunnel(cfg TunnelConfig) (*LANTunnel, error) {
 		routes:    make(map[uint64]route),
 		peers:     make(map[string]*clientPeer),
 	}
+	down, err := (discovery.ListenConfig{NetworkID: cfg.NetworkID, Log: t.discoveryLog()}).Listen(cfg.BindAddr)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("nethernet tunnel: downstream listen: %w", err)
+	}
+	t.down = down
+	// The probe only learns the upstream's advertisement. Client signaling
+	// never travels through it; each client gets a dedicated peer listener.
+	probe, err := (discovery.ListenConfig{BroadcastAddress: upAddr, Log: t.discoveryLog()}).Listen("0.0.0.0:0")
+	if err != nil {
+		_ = down.Close()
+		cancel()
+		return nil, fmt.Errorf("nethernet tunnel: upstream probe listen: %w", err)
+	}
+	t.probe = probe
 	stopDown := down.Notify(clientForwarder{t})
 	go func() {
 		defer close(t.done)
@@ -241,6 +247,67 @@ func NewLANTunnel(cfg TunnelConfig) (*LANTunnel, error) {
 	}()
 	t.log.Printf("nethernet lan tunnel up: downstream %s (network ID %s) -> upstream %s", cfg.BindAddr, down.NetworkID(), upAddr)
 	return t, nil
+}
+
+// discoveryLog is the logger handed to the discovery library. The library
+// logs an ERROR for every discovery request that reaches a listener with no
+// advertisement yet. On the LAN side that state is expected: it lasts from
+// startup until the upstream's advertisement is learned, and for as long as
+// the upstream is unreachable. A client broadcast also arrives once per
+// network interface, so those errors are collapsed into one rate-limited line.
+func (t *LANTunnel) discoveryLog() *slog.Logger {
+	return slog.New(discoveryHandler{inner: slog.Default().Handler(), t: t})
+}
+
+type discoveryHandler struct {
+	inner slog.Handler
+	t     *LANTunnel
+}
+
+func (h discoveryHandler) Enabled(ctx context.Context, l slog.Level) bool {
+	return h.inner.Enabled(ctx, l)
+}
+
+func (h discoveryHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return discoveryHandler{inner: h.inner.WithAttrs(attrs), t: h.t}
+}
+
+func (h discoveryHandler) WithGroup(name string) slog.Handler {
+	return discoveryHandler{inner: h.inner.WithGroup(name), t: h.t}
+}
+
+func (h discoveryHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == "error handling packet" && recordHas(r, "error", "application data not set yet") {
+		h.t.noteNoAdvertisement()
+		return nil
+	}
+	return h.inner.Handle(ctx, r)
+}
+
+func recordHas(r slog.Record, key, value string) bool {
+	found := false
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == key && fmt.Sprint(a.Value.Any()) == value {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// noteNoAdvertisement reports, at most once per lanTunnelNoAdvInterval, that
+// LAN clients are searching while the tunnel has nothing to advertise.
+func (t *LANTunnel) noteNoAdvertisement() {
+	t.mu.Lock()
+	if time.Since(t.lastNoAdv) < lanTunnelNoAdvInterval {
+		t.mu.Unlock()
+		return
+	}
+	t.lastNoAdv = time.Now()
+	t.mu.Unlock()
+	t.log.Printf("nethernet lan tunnel: LAN clients are searching for the world, but the upstream "+
+		"advertisement is not learned yet (normal for the first seconds after start; otherwise "+
+		"check that %s is reachable on UDP)", t.upAddr)
 }
 
 // NetworkID returns the tunnel's downstream network ID.
@@ -298,7 +365,7 @@ func (t *LANTunnel) peerFor(clientID string) *clientPeer {
 	if err != nil {
 		return nil
 	}
-	l, err := (discovery.ListenConfig{NetworkID: id, BroadcastAddress: t.upAddr}).Listen("0.0.0.0:0")
+	l, err := (discovery.ListenConfig{NetworkID: id, BroadcastAddress: t.upAddr, Log: t.discoveryLog()}).Listen("0.0.0.0:0")
 	if err != nil {
 		t.log.Printf("nethernet lan tunnel: upstream identity for client %s: %v", clientID, err)
 		return nil
