@@ -63,7 +63,7 @@ func main() {
 	flag.StringVar(&mediaClientIP, "media-client-address", "", "IPv4 address advertised to Bedrock clients for NetherNet UDP")
 	flag.StringVar(&mediaUpstreamIP, "media-upstream-address", "", "IPv4 address advertised to the upstream NetherNet server for UDP")
 	flag.StringVar(&lanDiscover, "lan-discover", "", "experimental: enable NetherNet LAN discovery/signaling bridge (UDP bind, e.g. :7551); empty = off")
-	flag.StringVar(&lanUpstream, "lan-upstream", "", "experimental: tunnel LAN signaling to an upstream NetherNet LAN host (host[:port], default 7551) instead of HTTP translation; requires --lan-discover")
+	flag.StringVar(&lanUpstream, "lan-upstream", "", "experimental: relay LAN signaling transparently to an upstream NetherNet LAN host (host[:port], default 7551) instead of HTTP translation; carries any Bedrock version; requires --lan-discover")
 	flag.StringVar(&lanMedia, "lan-media", "direct", "experimental: LAN tunnel media mode: direct (clients reach upstream candidates) or assist (proxy relays media for unroutable candidates, e.g. Docker-bridged upstream)")
 	flag.Uint64Var(&lanNetworkID, "lan-network-id", 0, "experimental: LAN discovery network ID; 0 = random")
 	flag.IntVar(&lanProtocol, "lan-protocol", 0, "experimental: advertised Bedrock protocol; 0 = mirror the upstream signaling status")
@@ -187,7 +187,7 @@ func main() {
 					log.Printf("lan tunnel close: %v", err)
 				}
 			}()
-			log.Printf("lan tunnel active (network ID %s, experimental, trusted LAN only)", tunnel.NetworkID())
+			log.Printf("lan tunnel active (transparent relay to %s, experimental, trusted LAN only)", lanUpstream)
 		} else if lanDiscover != "" {
 			data, err := lanServerData(remote, lanAuth, lanProtocol, lanVersion)
 			if err != nil {
