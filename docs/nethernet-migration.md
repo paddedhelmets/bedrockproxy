@@ -108,6 +108,93 @@ identities are kept warm for ten minutes after use. Confirmed on hardware
 (2026-11-26): a PC and a PS5 on separate accounts joined the same BDS
 simultaneously through the tunnel on the first attempt.
 
+The dedicated listeners are gone as of 2026-12-08 (next section): each client
+now has its own socket to the upstream and its packets pass unaltered, so it
+appears under its own network ID with no discovery round trip first. The
+property this section established is unchanged.
+
+## Protocol Version 1 and the Transparent Tunnel (2026-12-08)
+
+### Symptom
+
+Bedrock 1.26.70 clients could not join through the LAN tunnel. Discovery
+worked; the join failed; the proxy logged `decode: unknown packet ID: 3`
+eight times per attempt.
+
+### Finding
+
+1.26.70 moved LAN signaling to **protocol version 1**. Everything below was
+read off the wire by relaying datagrams between a 1.26.70 dedicated server and
+an older-protocol client with a decrypted trace of both directions, then
+confirmed by sending synthesized packets to the server:
+
+- **Header.** `uint16 total length | uint16 packet ID | uint64 sender |
+  uint64 protocol version | body`. The last field was padding, zero, in every
+  packet before 1.26.70 and is 1 in every 1.26.70 packet. A reliable message
+  in a version 0 header is silently ignored.
+- **Packet IDs 0, 1 and 2** (request, response, message) are unchanged.
+- **ID 3, reliable message:** `recipient | token | sequence | frame`. The
+  frame is the signal's own complete legacy message packet, length prefix
+  included, at version 1. `token` is a random per-process value of the sender;
+  `sequence` counts that sender's reliable messages.
+- **ID 4, acknowledgement:** `recipient | token | acknowledged sequence`.
+- **Retransmission:** a reliable message is repeated after 0.1s, 0.1s and
+  0.2s, then every 0.5s, and abandoned after eight sends. An acknowledgement
+  stops it at once.
+- **Legacy peers still work:** the server accepts a legacy offer and legacy
+  candidates, answers them with a reliable message, and acknowledges a legacy
+  offer with an empty plain message from network ID 0.
+
+The tunnel could not carry any of this because it was built on go-nethernet's
+discovery listener, which decodes packet IDs 0 to 2 and drops the rest. That
+is a property of any decoder: it goes stale each time Mojang adds a packet
+type.
+
+### Change
+
+The tunnel no longer decodes in order to forward. It is a transparent
+datagram relay:
+
+- Each LAN client gets its own socket to the upstream, and every datagram is
+  forwarded as received, discovery included. The client sees the upstream
+  under the upstream's own network ID, and the upstream sees the client as on
+  a direct connection.
+- The tunnel has no network ID of its own and rewrites no addresses, so packet
+  types it does not know, including ones added by later versions, pass.
+- It reads a packet only where it must act on it: to relay a connection's
+  media (`--lan-media assist`), which now finds the answer's candidates inside
+  a reliable message too, and to bridge protocol versions.
+- **Protocol bridge.** A reliable message that reaches a legacy peer is
+  carried to it as a plain message and acknowledged on its behalf, so the
+  sender stops repeating it. Since version 1 still accepts plain messages,
+  every pairing of legacy and version 1 client and server connects through the
+  tunnel.
+- Two earlier gaps close as a side effect: a client's first join no longer
+  waits on a discovery round trip for a fresh identity, and an advertisement
+  is never stale, because none is stored. The per-request `application data
+  not set yet` log noise is gone with the stored advertisement.
+
+### Validation
+
+Against a 1.26.70.3 dedicated server: an older-protocol client and a version 1
+client each connect through the tunnel in about 0.2s, directly and through the
+proxy binary with media assist. In-process tests cover all four pairings of
+legacy and version 1 client and server with real WebRTC connections, the
+packet-level bridge in both directions, and unknown packet types both ways.
+A reliable message captured from the server, rebuilt with its own text, is
+reproduced byte for byte, which is what makes rewriting an assisted answer
+safe. Validation with 1.26.70 client hardware is still to come.
+
+### Tooling
+
+- `landial -protocol 1` dials with version 1 signaling.
+- `lanrelay` is a transparent relay that prints a decrypted trace of both
+  directions and can write every datagram as hex, for reading a protocol
+  change off the wire.
+- `NETHERPROXY_LAB_UPSTREAM=host:port go test ./netherproxy -run TestLab`
+  runs the tunnel against a real server; without the variable those tests
+  skip.
+
 ## LAN Bridge Status (2026-10-31 hardware test)
 
 The experimental LAN bridge (`--lan-discover`) was validated on real clients up
@@ -127,9 +214,9 @@ to the upstream identity wall:
 
 Consequence: LAN-discovery bridging via HTTP translation is blocked for Mojang
 BDS upstreams. However, a LAN→LAN signaling tunnel (`--lan-upstream`) bypasses
-the wall entirely: the proxy republishes the upstream's own LAN advertisement
-and relays signaling verbatim, so the upstream experiences a vanilla LAN join
-with no HTTP signaling and no SDP identity assertions. Validated on hardware
+the wall entirely: the proxy relays discovery and signaling transparently,
+so the upstream experiences a vanilla LAN join with no HTTP signaling and no
+SDP identity assertions. Validated on hardware
 (2026-10-31): a LAN client discovered, joined, and played on the remote BDS
 through the tunnel, with media flowing directly between the client and the
 upstream's public ICE candidates. Tailnet-topology upstreams whose candidates
