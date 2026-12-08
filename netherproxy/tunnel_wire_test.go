@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -119,6 +120,25 @@ func discover(t *testing.T, client, upstream *udpSource, down *net.UDPAddr, clie
 		t.Fatalf("client received %x, want the upstream's response %x", got.data, response)
 	}
 	return arrived.from
+}
+
+// syncBuffer is a log sink a test can read while the tunnel is still
+// writing to it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 const (
@@ -256,7 +276,20 @@ func TestLANTunnelBridgesReliableOffersToLegacyUpstream(t *testing.T) {
 // bytes the tunnel does not understand, in both directions, untouched.
 func TestLANTunnelForwardsWhatItCannotRead(t *testing.T) {
 	upstream, client := newUDPSource(t), newUDPSource(t)
-	_, down := newPacketTunnel(t, upstream.addr())
+	logLines := &syncBuffer{}
+	tunnel, err := NewLANTunnel(TunnelConfig{
+		BindAddr:     freeUDPPort(t),
+		UpstreamAddr: upstream.addr().String(),
+		Logger:       log.New(logLines, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tunnel.Close() })
+	down, err := net.ResolveUDPAddr("udp4", tunnel.down.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
 	flow := discover(t, client, upstream, down, testClientID, testUpstreamID, ProtocolReliable, ProtocolReliable)
 
 	for name, datagram := range map[string][]byte{
@@ -271,6 +304,19 @@ func TestLANTunnelForwardsWhatItCannotRead(t *testing.T) {
 		upstream.send(t, flow, datagram)
 		if got := client.next(t, name); !bytes.Equal(got.data, datagram) {
 			t.Errorf("client received %x for %s, want %x", got.data, name, datagram)
+		}
+	}
+	// A packet type the tunnel does not read is reported once per side, so a
+	// new game version shows in the log without a capture.
+	unknown := seal(77, testClientID, ProtocolReliable, []byte("from a later version"))
+	upstream.send(t, flow, unknown)
+	client.next(t, "the repeated unknown packet type")
+	for _, want := range []string{
+		"relaying packet type 77 from the client which this proxy does not read",
+		"relaying packet type 77 from the upstream which this proxy does not read",
+	} {
+		if got := strings.Count(logLines.String(), want); got != 1 {
+			t.Errorf("log mentions %q %d times, want once:\n%s", want, got, logLines.String())
 		}
 	}
 }

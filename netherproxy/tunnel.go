@@ -85,6 +85,7 @@ type LANTunnel struct {
 	routes    map[uint64]*route // connection ID -> media assist relay
 	ads       map[uint64]string // advertisement of each upstream seen, to log changes
 	flowsFull bool              // whether the client limit was reported
+	unknown   map[string]bool   // packet types reported as relayed unread, by type and side
 }
 
 // flow is one LAN client's path to the upstream. Everything the client sends
@@ -247,6 +248,7 @@ func NewLANTunnel(cfg TunnelConfig) (*LANTunnel, error) {
 		own:       make(map[int]bool),
 		routes:    make(map[uint64]*route),
 		ads:       make(map[uint64]string),
+		unknown:   make(map[string]bool),
 	}
 	go t.serveDown()
 	go t.sweepLoop()
@@ -413,6 +415,7 @@ func (t *LANTunnel) fromClient(f *flow, raw []byte) []byte {
 		return raw
 	}
 	legacyUpstream := f.noteClient(pkt)
+	t.noteUnknown(pkt, true)
 	if pkt.ID == PacketAck {
 		if legacyUpstream {
 			return nil // meaningful only to a peer that sent a reliable message
@@ -461,6 +464,7 @@ func (t *LANTunnel) fromUpstream(f *flow, raw []byte) []byte {
 		return raw
 	}
 	f.noteUpstream(pkt)
+	t.noteUnknown(pkt, false)
 	if pkt.ID == PacketResponse {
 		t.noteAdvertisement(pkt)
 	}
@@ -610,6 +614,29 @@ func (t *LANTunnel) noteSignal(text string) {
 	t.mu.Unlock()
 	if failed {
 		r.assist.close()
+	}
+}
+
+// noteUnknown reports, once per packet type and side, that the tunnel is
+// relaying a packet type it does not read. Forwarding needs no understanding
+// of a packet; the report shows that a game version has added one.
+func (t *LANTunnel) noteUnknown(pkt DiscoveryPacket, fromClient bool) {
+	switch pkt.ID {
+	case PacketRequest, PacketResponse, PacketMessage, PacketReliable, PacketAck:
+		return
+	}
+	key := fmt.Sprintf("%d/%v", pkt.ID, fromClient)
+	t.mu.Lock()
+	known := t.unknown[key]
+	t.unknown[key] = true
+	t.mu.Unlock()
+	if !known {
+		side := "the upstream"
+		if fromClient {
+			side = "the client"
+		}
+		t.log.Printf("nethernet lan tunnel: relaying packet type %d from %s which this proxy does not read; it is passed on as received",
+			pkt.ID, side)
 	}
 }
 
