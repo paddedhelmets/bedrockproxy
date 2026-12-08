@@ -38,6 +38,8 @@ dist:
 	    -o "dist/lanprobe-$${goos}-$${rest}$${ext}" ./cmd/lanprobe; \
 	  GOOS=$$goos GOARCH=$$goarch GOARM=$$goarm CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" \
 	    -o "dist/landial-$${goos}-$${rest}$${ext}" ./cmd/landial; \
+	  GOOS=$$goos GOARCH=$$goarch GOARM=$$goarm CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" \
+	    -o "dist/lanrelay-$${goos}-$${rest}$${ext}" ./cmd/lanrelay; \
 	done
 	@echo "--- dist/ ---" && ls -la dist
 

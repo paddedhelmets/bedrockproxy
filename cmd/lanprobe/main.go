@@ -29,6 +29,7 @@ func main() {
 	var waitSeconds int
 	flag.StringVar(&target, "target", "127.0.0.1:7551", "UDP address of the NetherNet LAN host to probe")
 	flag.IntVar(&waitSeconds, "wait", 3, "seconds to wait for discovery responses")
+	raw := flag.Bool("raw", false, "also print the advertisement's raw application data as hex")
 	flag.Parse()
 	wait := time.Duration(waitSeconds) * time.Second
 
@@ -70,5 +71,8 @@ func main() {
 		fmt.Printf("  self-signed:   %v\n", sd.AcceptsSelfSignedAuth)
 		fmt.Printf("  nonce:         %q\n", sd.Nonce)
 		fmt.Printf("  connection:    %d\n", sd.ConnectionType)
+		if *raw {
+			fmt.Printf("  raw (%d bytes): %x\n", len(data), data)
+		}
 	}
 }
