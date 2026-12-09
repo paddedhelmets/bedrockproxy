@@ -81,6 +81,12 @@ the `bedrockproxy-<commit>` artifact. It contains platform binaries and
 ```sh
 go build -o bedrockproxy .          # the proxy
 go build -o bedping ./cmd/bedping   # the ping/debug client
+
+# LAN signaling diagnostics: a test dialer, a discovery probe, and a
+# transparent relay with a decrypted trace of what client and server exchange
+go build -o landial ./cmd/landial
+go build -o lanprobe ./cmd/lanprobe
+go build -o lanrelay ./cmd/lanrelay
 ```
 
 ## Run
@@ -110,7 +116,7 @@ Flags:
 | `--media-upstream-address` | *(required)* | IPv4 address visible to the upstream BDS. |
 | `--lan-discover` | *(off)* | Experimental: UDP bind for the NetherNet LAN discovery/signaling bridge (e.g. `:7551`). Trusted LAN only; unvalidated on console hardware. |
 | `--lan-network-id` | *(random)* | Experimental: LAN discovery network ID. |
-| `--lan-upstream` | *(off)* | Experimental: tunnel LAN signaling to an upstream NetherNet LAN host (`host[:port]`, default 7551) instead of HTTP translation. |
+| `--lan-upstream` | *(off)* | Experimental: tunnel LAN signaling to an upstream NetherNet LAN host (`host[:port]`, default 7551) instead of HTTP translation. A transparent relay: it carries the LAN signaling of any Bedrock version, 1.26.70's included, and bridges older clients and servers to it. |
 | `--lan-media` | `direct` | Experimental: `direct` passes upstream candidates through; `assist` relays media through the proxy when upstream candidates are unroutable (e.g. Docker-bridged BDS with published ports). |
 | `--lan-protocol` | *(mirror)* | Experimental: advertised protocol override. |
 | `--lan-version` | *(mirror)* | Experimental: advertised version override. |
@@ -164,7 +170,9 @@ On a Pi / mini-PC on the consoles' network:
 Or as a systemd service (see `deploy/README.md`). LAN discovery depends on the
 client and network; the Switch DNS path is validated in production
 (2026-11-01, multiple Switches), and LAN-tunnel joins are validated on
-PC/mobile clients.
+PC/mobile clients. The LAN tunnel carries the signaling protocol that Bedrock
+1.26.70 introduced, verified against a 1.26.70 dedicated server and confirmed
+on client hardware (2026-12-09); see `docs/nethernet-migration.md`.
 
 ## Nintendo Switch (DNS mode)
 

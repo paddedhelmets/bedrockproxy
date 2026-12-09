@@ -2,6 +2,7 @@ package netherproxy
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
@@ -43,9 +44,9 @@ func freeUDPPort(t *testing.T) string {
 }
 
 // TestLANTunnelRelaysDiscoveryAndSignaling verifies the full tunnel path: the
-// upstream's advertisement is republished downstream, client signals are
-// forwarded upstream with network ID translation, and upstream replies return
-// to the originating client.
+// upstream's own advertisement reaches the client unchanged, client signals
+// reach the upstream from the client's own network ID, and upstream replies
+// return to the originating client.
 func TestLANTunnelRelaysDiscoveryAndSignaling(t *testing.T) {
 	bdsAddr := freeUDPPort(t)
 	downAddr := freeUDPPort(t)
@@ -91,7 +92,7 @@ func TestLANTunnelRelaysDiscoveryAndSignaling(t *testing.T) {
 	var got discovery.ServerData
 	deadline := time.Now().Add(tunnelTestDeadline)
 	for time.Now().Before(deadline) {
-		if data, ok := client.Responses()[mustParseID(t, tunnel.NetworkID())]; ok {
+		if data, ok := client.Responses()[mustParseID(t, bds.NetworkID())]; ok {
 			if err := got.UnmarshalBinary(data); err != nil {
 				t.Fatalf("decode tunneled advertisement: %v", err)
 			}
@@ -105,7 +106,7 @@ func TestLANTunnelRelaysDiscoveryAndSignaling(t *testing.T) {
 
 	// 2. The client's offer reaches the BDS with the same connection ID.
 	if err := client.Signal(client.Context(), &nethernet.Signal{
-		Type: nethernet.SignalTypeOffer, NetworkID: tunnel.NetworkID(),
+		Type: nethernet.SignalTypeOffer, NetworkID: bds.NetworkID(),
 		ConnectionID: 42, Data: "v=0 offer-data",
 	}); err != nil {
 		t.Fatal(err)
@@ -212,22 +213,22 @@ func TestLANTunnelMediaAssistRewritesDockerCandidates(t *testing.T) {
 	stopClient := client.Notify(captureNotifier{clientSignals})
 	defer stopClient()
 
-	// Wait for the client to receive the tunnel's republished advertisement
-	// (this also teaches the client the tunnel's signaling address).
+	// Wait for the client to receive the BDS's advertisement through the
+	// tunnel (this also teaches the client where to signal).
 	deadline := time.Now().Add(tunnelTestDeadline)
 	for time.Now().Before(deadline) {
-		if _, ok := client.Responses()[mustParseID(t, tunnel.NetworkID())]; ok {
+		if _, ok := client.Responses()[mustParseID(t, bds.NetworkID())]; ok {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if _, ok := client.Responses()[mustParseID(t, tunnel.NetworkID())]; !ok {
+	if _, ok := client.Responses()[mustParseID(t, bds.NetworkID())]; !ok {
 		t.Fatal("client never received the tunnel advertisement")
 	}
 
 	// Client offer passes through to the BDS.
 	if err := client.Signal(client.Context(), &nethernet.Signal{
-		Type: nethernet.SignalTypeOffer, NetworkID: tunnel.NetworkID(),
+		Type: nethernet.SignalTypeOffer, NetworkID: bds.NetworkID(),
 		ConnectionID: 7, Data: "v=0\na=ice-ufrag:c\na=candidate:1 1 udp 1 192.168.1.50 52135 typ host\n",
 	}); err != nil {
 		t.Fatal(err)
@@ -360,13 +361,13 @@ func TestAssistMediaKeepsRouteAlive(t *testing.T) {
 	// Complete discovery + offer/answer to establish a routed assist relay.
 	deadline := time.Now().Add(tunnelTestDeadline)
 	for time.Now().Before(deadline) {
-		if _, ok := client.Responses()[mustParseID(t, tunnel.NetworkID())]; ok {
+		if _, ok := client.Responses()[mustParseID(t, bds.NetworkID())]; ok {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if err := client.Signal(client.Context(), &nethernet.Signal{
-		Type: nethernet.SignalTypeOffer, NetworkID: tunnel.NetworkID(),
+		Type: nethernet.SignalTypeOffer, NetworkID: bds.NetworkID(),
 		ConnectionID: 9, Data: "v=0\na=ice-ufrag:c\na=candidate:1 1 udp 1 192.168.1.50 52135 typ host\n",
 	}); err != nil {
 		t.Fatal(err)
@@ -396,7 +397,7 @@ func TestAssistMediaKeepsRouteAlive(t *testing.T) {
 	tunnel.mu.Lock()
 	r, ok := tunnel.routes[9]
 	tunnel.mu.Unlock()
-	if !ok || r.assist == nil {
+	if !ok || r == nil || r.assist == nil {
 		t.Fatal("route with assist not established")
 	}
 	assist := r.assist
@@ -425,7 +426,7 @@ func TestAssistMediaKeepsRouteAlive(t *testing.T) {
 		time.Sleep(routeTTL / 2)
 	}
 	// A sweep now must NOT close the live session.
-	tunnel.sweepRoutes()
+	tunnel.sweep()
 	select {
 	case <-assist.closed:
 		t.Fatal("sweep closed a media-active assist relay")
@@ -442,7 +443,7 @@ func TestAssistMediaKeepsRouteAlive(t *testing.T) {
 
 	// Go idle beyond routeTTL; the sweep must now reap route and relay.
 	time.Sleep(routeTTL * 2)
-	tunnel.sweepRoutes()
+	tunnel.sweep()
 	select {
 	case <-assist.closed:
 	case <-time.After(2 * time.Second):
@@ -458,9 +459,10 @@ func TestAssistMediaKeepsRouteAlive(t *testing.T) {
 
 // TestLANTunnelGivesEachClientItsOwnIdentity establishes two concurrent
 // clients through one tunnel against a BDS that accepts real WebRTC
-// connections, and verifies the BDS sees a distinct upstream identity per
-// client, equal to each client's own network ID. A single shared identity made
-// concurrent clients collide at the Bedrock session layer.
+// connections, and verifies the BDS sees a distinct network ID per client,
+// equal to each client's own. The tunnel once presented every client under
+// one identity, which made concurrent clients collide at the Bedrock session
+// layer.
 func TestLANTunnelGivesEachClientItsOwnIdentity(t *testing.T) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	bdsAddr := freeUDPPort(t)
@@ -495,9 +497,9 @@ func TestLANTunnelGivesEachClientItsOwnIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tunnel.Close()
-	tunnelID := mustParseID(t, tunnel.NetworkID())
+	tunnelID := mustParseID(t, bdsDisc.NetworkID())
 
-	// Two clients discover the tunnel through its republished advertisement.
+	// Two clients discover the BDS through the tunnel.
 	type clientPeer struct {
 		l *discovery.Listener
 	}
@@ -535,7 +537,7 @@ func TestLANTunnelGivesEachClientItsOwnIdentity(t *testing.T) {
 	for _, p := range peers {
 		go func(l *discovery.Listener) {
 			d := nethernet.Dialer{Log: quiet, AllowIdentitylessServer: true, ConnectionID: rand.Uint64()}
-			conn, err := d.DialContext(ctx, tunnel.NetworkID(), l)
+			conn, err := d.DialContext(ctx, bdsDisc.NetworkID(), l)
 			results <- result{err, conn}
 		}(p.l)
 	}
@@ -571,5 +573,143 @@ func TestLANTunnelGivesEachClientItsOwnIdentity(t *testing.T) {
 		if !seen[p.l.NetworkID()] {
 			t.Fatalf("BDS never saw client %d's own identity %s (saw %v)", i, p.l.NetworkID(), seen)
 		}
+	}
+}
+
+// startVersion1Server is a version 1 LAN server, as Bedrock 1.26.70 is, that
+// accepts real WebRTC connections.
+func startVersion1Server(t *testing.T, id uint64, name string) *LanPeer {
+	t.Helper()
+	signaling := newPeer(t, LanPeerConfig{NetworkID: id})
+	server, err := (nethernet.ListenConfig{
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), AllowAnonymous: true,
+	}).Listen(signaling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	advertisement, err := (&discovery.ServerData{
+		ServerName: name, Protocol: 2259, Version: "1.26.70",
+		AcceptsSelfSignedAuth: true, ConnectionType: 4,
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signaling.PongData(advertisement)
+	return signaling
+}
+
+// dialThrough discovers a server through the tunnel and dials it.
+func dialThrough(t *testing.T, ctx context.Context, client signalingEndpoint, serverID uint64) {
+	t.Helper()
+	deadline := time.Now().Add(tunnelTestDeadline)
+	for {
+		if _, ok := client.Responses()[serverID]; ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("client never discovered network ID %d through the tunnel", serverID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	d := nethernet.Dialer{
+		Log:                     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		AllowIdentitylessServer: true,
+		ConnectionID:            rand.Uint64(),
+	}
+	conn, err := d.DialContext(ctx, fmt.Sprint(serverID), client)
+	if err != nil {
+		t.Fatalf("dial through the tunnel: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+}
+
+// bridging reports which directions the tunnel has bridged for any flow.
+func bridging(tunnel *LANTunnel) uint8 {
+	var mask uint8
+	for _, f := range tunnel.flowsSnapshot() {
+		f.mu.Lock()
+		mask |= f.bridged
+		f.mu.Unlock()
+	}
+	return mask
+}
+
+const (
+	bridgeUp   uint8 = 1 // carried reliable messages from the client to the upstream
+	bridgeDown uint8 = 2 // acknowledged and carried the upstream's reliable messages
+)
+
+// TestLANTunnelCarriesVersion1Signaling has version 1 on both sides, which is
+// what a Bedrock 1.26.70 client joining a 1.26.70 server is: a real
+// connection through the tunnel with nothing translated.
+func TestLANTunnelCarriesVersion1Signaling(t *testing.T) {
+	const serverID = 424250
+	server := startVersion1Server(t, serverID, "Version One")
+	tunnel, down := newPacketTunnel(t, peerAddr(t, server))
+	client := newPeer(t, LanPeerConfig{BroadcastAddress: down})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	dialThrough(t, ctx, client, serverID)
+
+	if got := bridging(tunnel); got != 0 {
+		t.Errorf("tunnel bridged (%d) although both sides speak version 1; everything should pass as sent", got)
+	}
+}
+
+// TestLANTunnelBridgesLegacyClientToVersion1Server has a legacy client join a
+// version 1 server through the tunnel. The server's reliable answers have to
+// be acknowledged for the client and carried to it as plain messages.
+func TestLANTunnelBridgesLegacyClientToVersion1Server(t *testing.T) {
+	const serverID = 424252
+	server := startVersion1Server(t, serverID, "Version One")
+	tunnel, down := newPacketTunnel(t, peerAddr(t, server))
+	client, err := (discovery.ListenConfig{BroadcastAddress: down}).Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	dialThrough(t, ctx, client, serverID)
+
+	if got := bridging(tunnel); got&bridgeDown == 0 {
+		t.Errorf("tunnel bridged %d; a legacy client needed the upstream's reliable messages carried to it", got)
+	}
+}
+
+// TestLANTunnelBridgesVersion1ClientToLegacyServer has a version 1 client
+// join a legacy server through the tunnel. The client's reliable offers have
+// to reach the server as plain messages.
+func TestLANTunnelBridgesVersion1ClientToLegacyServer(t *testing.T) {
+	const serverID = 424253
+	legacyPort := freeUDPPort(t)
+	legacy, err := (discovery.ListenConfig{NetworkID: serverID}).Listen(legacyPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	legacy.ServerData(&discovery.ServerData{
+		ServerName: "Legacy", Protocol: 2225, Version: "1.26.61",
+		AcceptsSelfSignedAuth: true, ConnectionType: 4,
+	})
+	bds, err := (nethernet.ListenConfig{
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), AllowAnonymous: true,
+	}).Listen(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bds.Close()
+	tunnel, down := newPacketTunnel(t, mustUDP(t, legacyPort))
+	client := newPeer(t, LanPeerConfig{BroadcastAddress: down})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	dialThrough(t, ctx, client, serverID)
+
+	if got := bridging(tunnel); got&bridgeUp == 0 {
+		t.Errorf("tunnel bridged %d; a version 1 client needed its reliable messages carried to the legacy upstream", got)
 	}
 }
