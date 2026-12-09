@@ -171,8 +171,8 @@ Or as a systemd service (see `deploy/README.md`). LAN discovery depends on the
 client and network; the Switch DNS path is validated in production
 (2026-11-01, multiple Switches), and LAN-tunnel joins are validated on
 PC/mobile clients. The LAN tunnel carries the signaling protocol that Bedrock
-1.26.70 introduced, verified against a 1.26.70 dedicated server; see
-`docs/nethernet-migration.md`.
+1.26.70 introduced, verified against a 1.26.70 dedicated server and confirmed
+on client hardware (2026-12-09); see `docs/nethernet-migration.md`.
 
 ## Nintendo Switch (DNS mode)
 

@@ -183,7 +183,9 @@ legacy and version 1 client and server with real WebRTC connections, the
 packet-level bridge in both directions, and unknown packet types both ways.
 A reliable message captured from the server, rebuilt with its own text, is
 reproduced byte for byte, which is what makes rewriting an assisted answer
-safe. Validation with 1.26.70 client hardware is still to come.
+safe. Confirmed on hardware (2026-12-09): the operator ran the new build on
+real client hardware and 1.26.70 clients joined a 1.26.70 server through the
+tunnel.
 
 ### Tooling
 
