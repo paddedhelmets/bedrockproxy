@@ -172,6 +172,16 @@ func (a *assistRelay) pump(ttl time.Duration) {
 	}
 }
 
+// isClosed reports whether the relay has stopped.
+func (a *assistRelay) isClosed() bool {
+	select {
+	case <-a.closed:
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *assistRelay) close() {
 	a.once.Do(func() {
 		close(a.closed)
@@ -668,6 +678,25 @@ func (t *LANTunnel) noteAdvertisement(pkt DiscoveryPacket) {
 // forwarded to the upstream host at the advertised candidate port (peer-IP
 // targeting), which reaches Docker-bridged upstreams through published ports.
 func (t *LANTunnel) assistAnswer(connID uint64, answer string) (string, error) {
+	// The answer can arrive more than once: a reliable message is repeated
+	// until its recipient acknowledges it. Every copy must advertise the same
+	// socket, because the client may act on the first one, so a live relay
+	// for the same upstream port is reused rather than replaced.
+	_, candidates, err := rewriteCandidates(answer, t.advertise.String(), 0)
+	if err != nil {
+		return "", err
+	}
+	target := &net.UDPAddr{IP: t.upAddr.IP, Port: candidates[0].Port}
+	t.mu.Lock()
+	if existing := t.routes[connID]; existing != nil && existing.assist != nil &&
+		!existing.assist.isClosed() && existing.assist.target.Port == target.Port {
+		port := existing.assist.conn.LocalAddr().(*net.UDPAddr).Port
+		t.mu.Unlock()
+		rewritten, _, err := rewriteCandidates(answer, t.advertise.String(), port)
+		return rewritten, err
+	}
+	t.mu.Unlock()
+
 	addr, err := net.ResolveUDPAddr("udp4", t.mediaBind)
 	if err != nil {
 		return "", err
@@ -677,12 +706,11 @@ func (t *LANTunnel) assistAnswer(connID uint64, answer string) (string, error) {
 		return "", err
 	}
 	port := conn.LocalAddr().(*net.UDPAddr).Port
-	rewritten, candidates, err := rewriteCandidates(answer, t.advertise.String(), port)
+	rewritten, _, err := rewriteCandidates(answer, t.advertise.String(), port)
 	if err != nil {
 		_ = conn.Close()
 		return "", err
 	}
-	target := &net.UDPAddr{IP: t.upAddr.IP, Port: candidates[0].Port}
 	a := &assistRelay{conn: conn, target: target, log: t.log, closed: make(chan struct{})}
 	a.touch = func() { t.touchRoute(connID) }
 	t.mu.Lock()
