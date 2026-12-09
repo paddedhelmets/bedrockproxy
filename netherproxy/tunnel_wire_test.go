@@ -391,6 +391,14 @@ func TestLANTunnelMediaAssistRewritesReliableAnswer(t *testing.T) {
 		t.Fatalf("answer not rewritten: %q", text)
 	}
 
+	// The upstream repeats the answer until it is acknowledged. Each copy
+	// must advertise the same assist socket: the client may act on the first.
+	upstream.send(t, flow, SealReliable(testUpstreamID, testClientID, testToken, 4, "CONNECTRESPONSE 7 "+answer))
+	repeat := mustOpen(t, client.next(t, "the repeated answer").data)
+	if repeatText, _ := repeat.SignalText(); repeatText != text {
+		t.Fatalf("a repeated answer advertised a different socket:\n first %q\n again %q", text, repeatText)
+	}
+
 	// The client's acknowledgement is the upstream's to receive.
 	ack := SealAck(testClientID, testUpstreamID, testToken, 4)
 	client.send(t, down, ack)
