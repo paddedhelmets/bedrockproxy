@@ -111,6 +111,7 @@ Flags:
 | `--remote` | *(empty)* | RakNet `host:port`, or NetherNet signaling URL/host:port; required for a relay unless NetherNet `--remote-signal-url` is set. |
 | `--remote-signal-url` | *(empty)* | Explicit NetherNet upstream signaling URL; overrides `--remote`. |
 | `--bind` | `:19132` | TCP signaling bind in NetherNet mode; UDP bind in RakNet mode. |
+| `--tls-cert` / `--tls-key` | *(off)* | Serve NetherNet signaling over HTTPS with this certificate and key, which consoles from Bedrock 1.26.70 may require. |
 | `--media-bind` | `:0` | UDP relay bind for NetherNet media. Each session needs its own port; a fixed port prevents concurrent sessions. Port ranges are not supported. |
 | `--media-client-address` | *(required)* | IPv4 address visible to Bedrock clients. |
 | `--media-upstream-address` | *(required)* | IPv4 address visible to the upstream BDS. |
@@ -173,6 +174,13 @@ client and network; the Switch DNS path is validated in production
 PC/mobile clients. The LAN tunnel carries the signaling protocol that Bedrock
 1.26.70 introduced, verified against a 1.26.70 dedicated server and confirmed
 on client hardware (2026-12-09); see `docs/nethernet-migration.md`.
+
+> **Consoles on Bedrock 1.26.70 and later:** the console now requires the
+> signaling server to speak HTTPS with a certificate for the featured-server
+> hostname, which a private operator cannot obtain, so the DNS redirect method
+> stops working for them. LAN discovery is unaffected. See
+> `docs/switch-dns-mode-2026-12.md` for what changed, what other projects do
+> instead, and what a fix would take.
 
 ## Nintendo Switch (DNS mode)
 

@@ -2,16 +2,25 @@ package netherproxy
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha1"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -775,5 +784,119 @@ func TestInvalidSTUNDoesNotConsumeVerifiedBudgets(t *testing.T) {
 	r.handlePacket(iceResponse(check, "server-secret"), peer)
 	if r.upstream == nil || r.upstream.String() != peer.String() {
 		t.Fatal("invalid traffic blocked valid outstanding response")
+	}
+}
+
+// writeSelfSignedCert writes a certificate for 127.0.0.1 and its key into dir.
+func writeSelfSignedCert(t *testing.T, dir string) (certFile, keyFile string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile, keyFile = dir+"/cert.pem", dir+"/key.pem"
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+// freeTCPAddr returns a loopback address nobody is listening on.
+func freeTCPAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+// TestServeOverTLS serves signaling over HTTPS and joins through it, which is
+// what a console from Bedrock 1.26.70 requires.
+func TestServeOverTLS(t *testing.T) {
+	answer := "v=0\na=ice-ufrag:s\na=ice-pwd:serverpassword\na=candidate:1 1 udp 1 127.0.0.1 1234 typ host\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, answer)
+	}))
+	defer upstream.Close()
+	certFile, keyFile := writeSelfSignedCert(t, t.TempDir())
+	addr := freeTCPAddr(t)
+	s, err := New(Config{
+		BindAddr: addr, RemoteURL: upstream.URL, MediaBind: "127.0.0.1:0",
+		ClientAdvertiseAddr: "127.0.0.1", UpstreamAdvertiseAddr: "127.0.0.1",
+		Logger: log.New(io.Discard, "", 0), TLSCert: certFile, TLSKey: keyFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.closeRelays()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = s.Serve(ctx) }()
+
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	offer := "v=0\na=ice-ufrag:c\na=ice-pwd:clientpassword\na=candidate:1 1 udp 1 127.0.0.1 1235 typ host\n"
+	deadline := time.Now().Add(tunnelTestDeadline)
+	for {
+		response, err := client.Post("https://"+addr+"/v1/join/42", "text/plain", strings.NewReader(offer))
+		if err == nil {
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				body, _ := io.ReadAll(response.Body)
+				t.Fatalf("join over TLS: %d %s", response.StatusCode, body)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("HTTPS never came up on %s: %v", addr, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Plain HTTP must not be served on the same port.
+	if response, err := http.Post("http://"+addr+"/v1/join/42", "text/plain", strings.NewReader(offer)); err == nil {
+		response.Body.Close()
+		if response.StatusCode == http.StatusOK {
+			t.Fatal("the TLS listener answered a plain HTTP request")
+		}
+	}
+}
+
+// TestTLSConfigNeedsBothFiles rejects half a TLS configuration.
+func TestTLSConfigNeedsBothFiles(t *testing.T) {
+	certFile, _ := writeSelfSignedCert(t, t.TempDir())
+	base := func() Config {
+		return Config{RemoteURL: "http://127.0.0.1:1", MediaBind: "127.0.0.1:0",
+			ClientAdvertiseAddr: "127.0.0.1", UpstreamAdvertiseAddr: "127.0.0.1"}
+	}
+	if _, err := New(func() Config { c := base(); c.TLSCert = certFile; return c }()); err == nil {
+		t.Error("a certificate without a key was accepted")
+	}
+	if _, err := New(func() Config { c := base(); c.TLSKey = certFile; return c }()); err == nil {
+		t.Error("a key without a certificate was accepted")
+	}
+	if _, err := New(func() Config { c := base(); c.TLSCert, c.TLSKey = "/nonexistent/cert", "/nonexistent/key"; return c }()); err == nil {
+		t.Error("missing TLS files were accepted")
 	}
 }
