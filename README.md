@@ -174,6 +174,13 @@ PC/mobile clients. The LAN tunnel carries the signaling protocol that Bedrock
 1.26.70 introduced, verified against a 1.26.70 dedicated server and confirmed
 on client hardware (2026-12-09); see `docs/nethernet-migration.md`.
 
+> **Consoles on Bedrock 1.26.70 and later:** the console now requires the
+> signaling server to speak HTTPS with a certificate for the featured-server
+> hostname, which a private operator cannot obtain, so the DNS redirect method
+> stops working for them. LAN discovery is unaffected. See
+> `docs/switch-dns-mode-2026-12.md` for what changed, what other projects do
+> instead, and what a fix would take.
+
 ## Nintendo Switch (DNS mode)
 
 The Switch can't be reached by LAN broadcast (Nintendo restricts it to its own
