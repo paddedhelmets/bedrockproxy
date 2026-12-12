@@ -50,6 +50,8 @@ func main() {
 		lanProtocol     int
 		lanVersion      string
 		lanAuth         string
+		tlsCert         string
+		tlsKey          string
 		dnsListen       string
 		dnsUpstream     string
 		dnsTargetIP     string
@@ -60,6 +62,8 @@ func main() {
 	flag.StringVar(&cfg.RemoteAddr, "remote", "", "remote Bedrock server host:port (RakNet) or signaling URL/host:port (NetherNet)")
 	flag.StringVar(&remoteSignalURL, "remote-signal-url", "", "upstream NetherNet signaling URL; defaults to --remote in NetherNet mode")
 	flag.StringVar(&mediaBind, "media-bind", ":0", "NetherNet UDP relay bind address")
+	flag.StringVar(&tlsCert, "tls-cert", "", "certificate file to serve NetherNet signaling over HTTPS; with --tls-key")
+	flag.StringVar(&tlsKey, "tls-key", "", "key file to serve NetherNet signaling over HTTPS; with --tls-cert")
 	flag.StringVar(&mediaClientIP, "media-client-address", "", "IPv4 address advertised to Bedrock clients for NetherNet UDP")
 	flag.StringVar(&mediaUpstreamIP, "media-upstream-address", "", "IPv4 address advertised to the upstream NetherNet server for UDP")
 	flag.StringVar(&lanDiscover, "lan-discover", "", "experimental: enable NetherNet LAN discovery/signaling bridge (UDP bind, e.g. :7551); empty = off")
@@ -152,6 +156,8 @@ func main() {
 			UpstreamAdvertiseAddr: mediaUpstreamIP,
 			MediaIdleTTL:          cfg.SessionIdleTTL,
 			Logger:                log.Default(),
+			TLSCert:               tlsCert,
+			TLSKey:                tlsKey,
 		})
 		if err != nil {
 			log.Fatalf("nethernet init: %v", err)

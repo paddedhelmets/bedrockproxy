@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -57,6 +58,12 @@ type Config struct {
 	MediaIdleTTL          time.Duration
 	Client                *http.Client
 	Logger                *log.Logger
+	// TLSCert and TLSKey are the certificate and key files for serving
+	// signaling over HTTPS. Consoles from Bedrock 1.26.70 require HTTPS from a
+	// signaling server, with a certificate for the name they connect to.
+	// Both are required together; with neither, signaling is plain HTTP.
+	TLSCert string
+	TLSKey  string
 }
 
 // Server relays signaling and forwards encrypted WebRTC UDP packets.
@@ -70,6 +77,7 @@ type Server struct {
 	mediaIdleTTL          time.Duration
 	client                *http.Client
 	log                   *log.Logger
+	tlsCert, tlsKey       string
 
 	mu       sync.Mutex
 	relays   map[*iceRelay]struct{}
@@ -110,6 +118,17 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MediaIdleTTL < 0 {
 		return nil, errors.New("nethernet: MediaIdleTTL must be positive")
 	}
+	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+		return nil, errors.New("nethernet: TLSCert and TLSKey must be given together")
+	}
+	for _, file := range []string{cfg.TLSCert, cfg.TLSKey} {
+		if file == "" {
+			continue
+		}
+		if _, err := os.Stat(file); err != nil {
+			return nil, fmt.Errorf("nethernet: TLS file: %w", err)
+		}
+	}
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{Timeout: 20 * time.Second}
 	}
@@ -131,6 +150,8 @@ func New(cfg Config) (*Server, error) {
 		mediaIdleTTL:          cfg.MediaIdleTTL,
 		client:                cfg.Client,
 		log:                   cfg.Logger,
+		tlsCert:               cfg.TLSCert,
+		tlsKey:                cfg.TLSKey,
 		relays:                make(map[*iceRelay]struct{}),
 	}, nil
 }
@@ -190,8 +211,16 @@ func (s *Server) Serve(ctx context.Context) error {
 	reapCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go s.reapRelays(reapCtx)
-	s.log.Printf("nethernet signaling/media relay up: %s -> %s", s.bindAddr, s.remote)
-	err = server.Serve(listener)
+	scheme := "http"
+	if s.tlsCert != "" {
+		scheme = "https"
+	}
+	s.log.Printf("nethernet signaling/media relay up: %s://%s -> %s", scheme, s.bindAddr, s.remote)
+	if s.tlsCert != "" {
+		err = server.ServeTLS(listener, s.tlsCert, s.tlsKey)
+	} else {
+		err = server.Serve(listener)
+	}
 	close(done)
 	s.closeRelays()
 	if errors.Is(err, http.ErrServerClosed) || ctx.Err() != nil {

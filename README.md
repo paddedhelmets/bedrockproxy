@@ -111,6 +111,7 @@ Flags:
 | `--remote` | *(empty)* | RakNet `host:port`, or NetherNet signaling URL/host:port; required for a relay unless NetherNet `--remote-signal-url` is set. |
 | `--remote-signal-url` | *(empty)* | Explicit NetherNet upstream signaling URL; overrides `--remote`. |
 | `--bind` | `:19132` | TCP signaling bind in NetherNet mode; UDP bind in RakNet mode. |
+| `--tls-cert` / `--tls-key` | *(off)* | Serve NetherNet signaling over HTTPS with this certificate and key, which consoles from Bedrock 1.26.70 may require. |
 | `--media-bind` | `:0` | UDP relay bind for NetherNet media. Each session needs its own port; a fixed port prevents concurrent sessions. Port ranges are not supported. |
 | `--media-client-address` | *(required)* | IPv4 address visible to Bedrock clients. |
 | `--media-upstream-address` | *(required)* | IPv4 address visible to the upstream BDS. |
